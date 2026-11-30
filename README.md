@@ -16,7 +16,7 @@ Official implementation of **Pixel-Grounded Super-Resolution (PGSR)**, which use
 
 ## News
 
-- **2026-11-30:** The PGSR ×4 checkpoint is available on [Google Drive](https://drive.google.com/drive/folders/116hOvTvVlAWD7rG3iR2C5iy1WoWkMYCM).
+- **2026-11-30:** The PGSR checkpoint is available! [Download from Google Drive](https://drive.google.com/drive/folders/116hOvTvVlAWD7rG3iR2C5iy1WoWkMYCM).
 - **2026-09:** PGSR accepted to **NeurIPS 2026 as a poster**!
 - **2026-08-10:** Our [paper](https://arxiv.org/abs/2608.09133) is available on arXiv.
 - **2026-08-03:** Training and evaluation code organized for release.
@@ -84,7 +84,7 @@ Place downloaded datasets under `Data/`, or pass their locations directly with `
 
 ## Inference
 
-Download the ×4 checkpoint `pgsr_x4.pt` from [Google Drive](https://drive.google.com/drive/folders/116hOvTvVlAWD7rG3iR2C5iy1WoWkMYCM) and place it under `checkpoints/`.
+Download the checkpoint `pgsr_x4.pt` from [Google Drive](https://drive.google.com/drive/folders/116hOvTvVlAWD7rG3iR2C5iy1WoWkMYCM) and place it under `checkpoints/`.
 The weights are a derivative of FLUX.1-dev and are released under the FLUX.1 [dev] Non-Commercial License;
 the license and a model card are in the same folder. This checkpoint was retrained for the public release,
 so its numbers do not match Table 1 of the paper exactly.
