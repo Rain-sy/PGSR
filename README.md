@@ -4,7 +4,7 @@
 
 **NeurIPS 2026 · Poster**
 
-[Paper (arXiv)](https://arxiv.org/abs/2608.09133) · [Project Page](https://rain-sy.github.io/projects/PGSR/) · [Method](#method-overview) · [Visual Results](#visual-results) · [Installation](#installation) · [Inference](#inference) · [Training](#training)
+[Paper (arXiv)](https://arxiv.org/abs/2608.09133) · [Project Page](https://rain-sy.github.io/projects/PGSR/) · [Checkpoint](https://drive.google.com/drive/folders/116hOvTvVlAWD7rG3iR2C5iy1WoWkMYCM) · [Method](#method-overview) · [Visual Results](#visual-results) · [Installation](#installation) · [Inference](#inference) · [Training](#training)
 
 </div>
 
@@ -16,7 +16,7 @@ Official implementation of **Pixel-Grounded Super-Resolution (PGSR)**, which use
 
 ## News
 
-- **Coming soon:** PGSR checkpoints.
+- **2026-11-30:** The PGSR ×4 checkpoint is available on [Google Drive](https://drive.google.com/drive/folders/116hOvTvVlAWD7rG3iR2C5iy1WoWkMYCM).
 - **2026-09:** PGSR accepted to **NeurIPS 2026 as a poster**!
 - **2026-08-10:** Our [paper](https://arxiv.org/abs/2608.09133) is available on arXiv.
 - **2026-08-03:** Training and evaluation code organized for release.
@@ -84,13 +84,16 @@ Place downloaded datasets under `Data/`, or pass their locations directly with `
 
 ## Inference
 
-Use your own trained PGSR checkpoint until public weights are released.
+Download the ×4 checkpoint `pgsr_x4.pt` from [Google Drive](https://drive.google.com/drive/folders/116hOvTvVlAWD7rG3iR2C5iy1WoWkMYCM) and place it under `checkpoints/`.
+The weights are a derivative of FLUX.1-dev and are released under the FLUX.1 [dev] Non-Commercial License;
+the license and a model card are in the same folder. This checkpoint was retrained for the public release,
+so its numbers do not match Table 1 of the paper exactly.
 
 ### Full attention
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python evaluate_pgsr.py \
-  --checkpoint checkpoints/pgsr/best_model.pt \
+  --checkpoint checkpoints/pgsr_x4.pt \
   --lr_dir Data/DIV2K/DIV2K_valid_LR_bicubic_X4 \
   --hr_dir Data/DIV2K/DIV2K_valid_HR \
   --num_steps 20 \
