@@ -243,6 +243,35 @@ DEGRADATION_PRESETS = {
         },
         'description': 'Milder Real-ESRGAN-style degradation for RealSR/DRealSR fidelity.',
     },
+    # Light preset: blur and noise levels close to those measured on the RealSR test inputs.
+    # Same target sharpening as 'realesrgan_mild', so the two differ only in the LR degradation.
+    # NOTE on poisson_scale*: _random_noise uses the scale as a photon-count multiplier, so a LARGER
+    # value means LESS noise (std on mid-grey: 0.05 -> 50/255, 3 -> 6.5/255, 40 -> 1.8/255), the
+    # opposite of Real-ESRGAN's convention.
+    'realesrgan_light': {
+        'cfg': {
+            **REALESRGAN_CFG,
+            'blur_sigma': [0.2, 1.2],
+            'blur_sigma2': [0.2, 0.6],
+            'second_blur_prob': 0.3,
+            'resize_range1': [0.6, 1.2],
+            'resize_range2': [0.7, 1.1],
+            'noise_sigma1': [0.0, 6.0],
+            'noise_sigma2': [0.0, 4.0],
+            'poisson_scale1': [4.0, 40.0],
+            'poisson_scale2': [6.0, 60.0],
+            'jpeg_range1': [75, 98],
+            'jpeg_range2': [75, 98],
+            'final_sinc_prob': 0.2,
+            'paired_prob': 0.0,
+            'bicubic_prob': 0.20,
+        },
+        'usm': {
+            **USM_CFG,
+            'weight': 0.35,
+        },
+        'description': 'Light degradation close to the blur/noise level of real RealSR inputs.',
+    },
     'bsrgan': {
         'cfg': {
             **REALESRGAN_CFG,
@@ -279,6 +308,27 @@ DEGRADATION_PRESETS = {
         },
         'description': 'Synthetic degradation with a larger paired-real-data mix.',
     },
+}
+
+
+# Factorial hybrids of 'realesrgan_mild' and 'realesrgan_light'. With target sharpening off, the light
+# preset did better on RealSR and worse on DRealSR than the mild one in our runs; each hybrid takes
+# only one half of the light preset, to separate the effect of its blur / resize from its noise / JPEG.
+_LIGHT_BLUR_KEYS = ('blur_sigma', 'blur_sigma2', 'second_blur_prob', 'resize_range1', 'resize_range2',
+                    'final_sinc_prob')
+_LIGHT_NOISE_KEYS = ('noise_sigma1', 'noise_sigma2', 'poisson_scale1', 'poisson_scale2',
+                     'jpeg_range1', 'jpeg_range2')
+DEGRADATION_PRESETS['realesrgan_lightnoise'] = {
+    'cfg': {**DEGRADATION_PRESETS['realesrgan_mild']['cfg'],
+            **{k: DEGRADATION_PRESETS['realesrgan_light']['cfg'][k] for k in _LIGHT_NOISE_KEYS}},
+    'usm': dict(DEGRADATION_PRESETS['realesrgan_mild']['usm']),
+    'description': "Mild preset's blur / resize with the light preset's noise and JPEG levels.",
+}
+DEGRADATION_PRESETS['realesrgan_lightblur'] = {
+    'cfg': {**DEGRADATION_PRESETS['realesrgan_mild']['cfg'],
+            **{k: DEGRADATION_PRESETS['realesrgan_light']['cfg'][k] for k in _LIGHT_BLUR_KEYS}},
+    'usm': dict(DEGRADATION_PRESETS['realesrgan_mild']['usm']),
+    'description': "Light preset's blur / resize with the mild preset's noise and JPEG levels.",
 }
 
 
@@ -468,7 +518,19 @@ class SRDataset(Dataset):
         usm_radius=1.0,
         usm_threshold=10.0,
         usm_apply_prob=1.0,
+        realesrgan_cfg_alt=None,
+        alt_prob=0.0,
+        target_blur_sigma=None,
+        target_blur_prob=1.0,
     ):
+        # Optional softening of the training target: web-sourced HR images carry several times more
+        # pixel-level detail than the ground truth of real camera pairs (RealSR / DRealSR). A Gaussian
+        # blur with a radius drawn per sample from [lo, hi] is applied to the HR crop before the LR is
+        # synthesized from it, so target and input stay consistent. Off when None.
+        self._target_blur_sigma = (
+            (float(target_blur_sigma[0]), float(target_blur_sigma[1])) if target_blur_sigma else None
+        )
+        self._target_blur_prob = float(target_blur_prob)
         self.hr_dir = hr_dir
         self.lr_dir = lr_dir
         self.resolution = resolution
@@ -477,6 +539,11 @@ class SRDataset(Dataset):
         self.is_val = is_val
         self.degrade_mode = degrade_mode
         self.realesrgan_cfg = dict(realesrgan_cfg or {})
+        # Optional second degradation config: each training sample uses it with probability alt_prob
+        # and the main one otherwise (a per-sample mixture of two presets).
+        self._realesrgan_cfg_main = self.realesrgan_cfg
+        self._realesrgan_cfg_alt = dict(realesrgan_cfg_alt) if realesrgan_cfg_alt else None
+        self._alt_prob = float(alt_prob)
         self.geom_aug = bool(geom_aug)
         self.usm_mode = usm_mode
         self.usm_weight = float(usm_weight)
@@ -540,9 +607,21 @@ class SRDataset(Dataset):
             else:
                 x = np.random.randint(0, hr_w - crop_size + 1)
                 y = np.random.randint(0, hr_h - crop_size + 1)
-            return hr_img.crop((x, y, x + crop_size, y + crop_size))
+            return self._soften_target(hr_img.crop((x, y, x + crop_size, y + crop_size)))
 
-        return hr_img.resize((crop_size, crop_size), PIL_RESAMPLING.BICUBIC)
+        return self._soften_target(hr_img.resize((crop_size, crop_size), PIL_RESAMPLING.BICUBIC))
+
+    def _soften_target(self, hr_crop):
+        """Training only: blur the HR crop slightly (see target_blur_sigma in __init__)."""
+        if self.is_val or self._target_blur_sigma is None:
+            return hr_crop
+        if self._target_blur_prob < 1.0 and np.random.rand() >= self._target_blur_prob:
+            return hr_crop
+        lo, hi = self._target_blur_sigma
+        sigma = float(np.random.uniform(lo, hi)) if hi > lo else lo
+        if sigma <= 0:
+            return hr_crop
+        return hr_crop.filter(ImageFilter.GaussianBlur(radius=sigma))
 
     def _paired_crop(self, hr_img, lr_img):
         hr_w, hr_h = hr_img.size
@@ -931,6 +1010,11 @@ class SRDataset(Dataset):
                 lr_up = self._bicubic_degrade(hr_crop)
         else:
             if self.degrade_mode == 'realesrgan':
+                if self._realesrgan_cfg_alt is not None:
+                    # every degradation helper reads self.realesrgan_cfg; one sample is built at a time
+                    # per worker, so pointing it at the config drawn for this sample is safe
+                    self.realesrgan_cfg = (self._realesrgan_cfg_alt if np.random.rand() < self._alt_prob
+                                           else self._realesrgan_cfg_main)
                 mix_paired_prob = float(self.realesrgan_cfg.get('paired_prob', 0.0))
                 mix_bicubic_prob = float(self.realesrgan_cfg.get('bicubic_prob', 0.0))
                 mix_rand = np.random.rand()
@@ -2012,8 +2096,18 @@ def calculate_psnr(pred, target):
 
 @torch.no_grad()
 def validate(system, accelerator, val_loader, device, num_samples=10,
-             num_steps=20, guidance=3.5, strength=0.7, lpips_model=None):
-    """验证（使用官方 scheduler）"""
+             num_steps=20, guidance=3.5, strength=0.7, lpips_model=None, seed=None):
+    """验证（使用官方 scheduler）
+
+    With ``seed`` set, sample i is drawn with seed+i, so every epoch is scored on
+    the same sampling noise; the training RNG stream is restored afterwards.
+    """
+    rng_state = None
+    if seed is not None:
+        rng_state = (
+            torch.get_rng_state(),
+            torch.cuda.get_rng_state(device) if device.type == 'cuda' else None,
+        )
     unwrapped = accelerator.unwrap_model(system)
     unwrapped.pixel_extractor.eval()
     unwrapped.pixel_fuse_proj.eval()
@@ -2023,11 +2117,15 @@ def validate(system, accelerator, val_loader, device, num_samples=10,
 
     psnr_list = []
     lpips_list = []
+    psnr_cf_list = []
+    lpips_cf_list = []
     max_samples = None if (num_samples is None or num_samples <= 0) else int(num_samples)
 
     for i, batch in enumerate(val_loader):
         if max_samples is not None and i >= max_samples:
             break
+        if seed is not None:
+            torch.manual_seed(int(seed) + i)
 
         hr = batch['hr'].to(device).to(torch.bfloat16)
         lr = batch['lr'].to(device).to(torch.bfloat16)
@@ -2045,6 +2143,18 @@ def validate(system, accelerator, val_loader, device, num_samples=10,
                 hr.float().clamp(-1, 1),
             ).mean().float().item()
             lpips_list.append(lpips_val)
+
+        # The same metrics after an AdaIN colour fix against the LR input. Global
+        # colour / contrast drift moves the raw PSNR by several tenths of a dB from
+        # one epoch to the next; these values are insensitive to it. Logged only,
+        # checkpoint selection still uses the raw metrics.
+        sr_cf = _adain_color_fix(sr.float().clamp(-1, 1), lr.float().clamp(-1, 1))
+        psnr_cf_list.append(calculate_psnr(sr_cf, hr.float()))
+        if lpips_model is not None:
+            lpips_cf_list.append(
+                lpips_model(sr_cf, hr.float().clamp(-1, 1)).mean().float().item()
+            )
+        del sr_cf
         del hr, lr, hr_lat, lr_lat, sr_lat, sr
         if device.type == 'cuda':
             torch.cuda.empty_cache()
@@ -2065,11 +2175,98 @@ def validate(system, accelerator, val_loader, device, num_samples=10,
     gc.collect()
     if device.type == 'cuda':
         torch.cuda.empty_cache()
+    if rng_state is not None:
+        torch.set_rng_state(rng_state[0])
+        if rng_state[1] is not None:
+            torch.cuda.set_rng_state(rng_state[1], device)
 
     return {
         'psnr': float(np.mean(psnr_list)) if psnr_list else 0.0,
         'lpips': float(np.mean(lpips_list)) if lpips_list else None,
+        'psnr_cf': float(np.mean(psnr_cf_list)) if psnr_cf_list else None,
+        'lpips_cf': float(np.mean(lpips_cf_list)) if lpips_cf_list else None,
     }
+
+
+def _adain_color_fix(sr, ref, eps=1e-5):
+    """Match the per-channel mean and std of ``sr`` to ``ref`` (both B x C x H x W in [-1, 1]).
+
+    ``ref`` is the LR input; it is resized to the size of ``sr`` when the sizes differ.
+    """
+    if ref.shape[-2:] != sr.shape[-2:]:
+        ref = F.interpolate(ref, size=sr.shape[-2:], mode='bicubic', align_corners=False)
+    sr_mean = sr.mean(dim=(2, 3), keepdim=True)
+    sr_std = sr.std(dim=(2, 3), keepdim=True) + eps
+    ref_mean = ref.mean(dim=(2, 3), keepdim=True)
+    ref_std = ref.std(dim=(2, 3), keepdim=True) + eps
+    return ((sr - sr_mean) / sr_std * ref_std + ref_mean).clamp(-1, 1)
+
+
+class WeightEMA:
+    """Exponential moving average of a module's trainable weights.
+
+    The average is kept in fp32 in host memory, so it takes no GPU memory. It is
+    refreshed every ``update_every`` optimizer updates with the correspondingly
+    larger step, so the averaging horizon stays about ``1 / (1 - decay)`` optimizer
+    updates. ``swap_in`` writes the average into the live parameters (for validation
+    or saving) and ``swap_out`` restores the training weights bit for bit; the
+    optimizer's own copies are never touched.
+    """
+
+    def __init__(self, module, decay, update_every=10):
+        self.decay = float(decay)
+        self.update_every = max(1, int(update_every))
+        self.params = [p for p in module.parameters() if p.requires_grad]
+        self.shadow = [p.detach().to('cpu', torch.float32, copy=True) for p in self.params]
+        self.num_calls = 0
+        self.num_updates = 0
+        self._backup = None
+
+    @torch.no_grad()
+    def update(self):
+        """Call once per optimizer update."""
+        self.num_calls += 1
+        if self.num_calls % self.update_every != 0:
+            return
+        self.num_updates += 1
+        decay = min(self.decay ** self.update_every,
+                    (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        for avg, p in zip(self.shadow, self.params):
+            avg.lerp_(p.detach().to('cpu', torch.float32), 1.0 - decay)
+
+    @torch.no_grad()
+    def swap_in(self):
+        self._backup = [p.detach().to('cpu', copy=True) for p in self.params]
+        for avg, p in zip(self.shadow, self.params):
+            p.data.copy_(avg)
+
+    @torch.no_grad()
+    def swap_out(self):
+        for saved, p in zip(self._backup, self.params):
+            p.data.copy_(saved)
+        self._backup = None
+
+
+def _refresh_deepspeed_master_weights(optimizer):
+    """Copy the model's current weights into DeepSpeed ZeRO's fp32 master copies.
+
+    ZeRO builds its fp32 master weights inside ``accelerator.prepare()``. Weights
+    written into the model after that point (``--resume`` and its resets) are not
+    seen by the optimizer: its first update would write the stale masters back
+    and silently discard the resumed weights. Returns True if a ZeRO optimizer
+    was refreshed, False for optimizers without master copies.
+    """
+    inner = getattr(optimizer, 'optimizer', optimizer)
+    refresh = getattr(inner, 'refresh_fp32_params', None)
+    if refresh is None:
+        refresh = getattr(inner, '_restore_from_bit16_weights', None)
+    if refresh is None:
+        return False
+    with torch.no_grad():
+        refresh()
+    return True
+
+
 def _strip_module_prefix(state_dict):
     """Strip an optional DDP/DeepSpeed ``module.`` prefix from state_dict keys."""
     return {k[7:] if k.startswith("module.") else k: v for k, v in state_dict.items()}
@@ -2283,6 +2480,13 @@ def main():
     parser.add_argument('--degradation_preset', type=str, default='realesrgan',
                         choices=list(DEGRADATION_PRESETS.keys()),
                         help='Stage-2 degradation preset recorded in checkpoints.')
+    parser.add_argument('--degradation_mix_preset', type=str, default=None,
+                        choices=list(DEGRADATION_PRESETS.keys()),
+                        help='Second degradation preset: each training sample is degraded with it with '
+                             'probability --degradation_mix_prob and with --degradation_preset otherwise. '
+                             'Target sharpening always follows --degradation_preset / --usm_weight.')
+    parser.add_argument('--degradation_mix_prob', type=float, default=0.5,
+                        help='Share of training samples degraded with --degradation_mix_preset.')
     parser.add_argument('--real_paired_hr_dirs', type=str, default='',
                         help='Comma-separated extra HR dirs for paired real-data mixing.')
     parser.add_argument('--real_paired_lr_dirs', type=str, default='',
@@ -2312,7 +2516,8 @@ def main():
     parser.add_argument('--epochs_mode', type=str, default='absolute', choices=['absolute', 'stage'],
                         help='Epoch interpretation on resume: absolute=target global epoch (legacy), stage=run this many additional epochs.')
     parser.add_argument('--lr', type=float, default=1e-5)
-    parser.add_argument('--warmup_epochs', type=int, default=5)
+    parser.add_argument('--warmup_epochs', type=float, default=5,
+                        help='Linear warmup length in epochs (fractions allowed, e.g. 0.5).')
     parser.add_argument('--guidance', type=float, default=3.5)
     parser.add_argument('--control_guidance_start', type=float, default=0.0)
     parser.add_argument('--control_guidance_end', type=float, default=1.0)
@@ -2334,6 +2539,14 @@ def main():
     parser.add_argument('--val_num_steps', type=int, default=20)
     parser.add_argument('--val_num_samples', type=int, default=10,
                         help='Number of validation samples per epoch (<=0 means full validation set)')
+    parser.add_argument('--ema_decay', type=float, default=0.0,
+                        help='Keep an exponential moving average of the trainable weights, updated once per '
+                             'optimizer update (0 = off, e.g. 0.999). When on, validation also scores the EMA '
+                             'weights and *_ema.pt checkpoints (weights only) are written next to the regular '
+                             'ones. The average restarts from the loaded weights on --resume.')
+    parser.add_argument('--val_seed', type=int, default=None,
+                        help='Fix the validation sampling noise (sample i uses seed+i) so epochs are '
+                             'comparable. Default: unseeded, as in earlier runs.')
     parser.add_argument('--val_calc_lpips', action='store_true',
                         help='Also compute LPIPS on validation set')
     parser.add_argument('--best_metric', type=str, default='psnr', choices=['psnr', 'lpips'],
@@ -2381,6 +2594,11 @@ def main():
     # Checkpointing
     parser.add_argument('--save_dir', type=str, default='./checkpoints/pgsr')
     parser.add_argument('--save_interval', type=int, default=10)
+    parser.add_argument('--ckpt_no_optimizer', action='store_true',
+                        help='Leave the optimizer / LR-scheduler state out of saved checkpoints. They then '
+                             'hold weights only (about 3.6 GB instead of 6-15 GB, the optimizer share grows '
+                             'as the GPU count falls) and cannot continue a run with its momentum. '
+                             'Meant for short comparison runs.')
     parser.add_argument('--val_interval', type=int, default=1)
     parser.add_argument('--resume', type=str, default=None)
     parser.add_argument('--resume_optimizer', action='store_true', default=False,
@@ -2411,6 +2629,16 @@ def main():
                         help='L2 penalty on learnable_text_delta.float().pow(2).mean().')
     parser.add_argument('--controlnet_lr_scale', type=float, default=1.0,
                         help='Multiplier applied to --lr for the ControlNet param group (use <1 for Stage 2 fine-tuning, e.g. 0.1).')
+    parser.add_argument('--pixel_lr_scale', type=float, default=10.0,
+                        help='Multiplier applied to --lr for the pixel-branch param group (default 10).')
+    parser.add_argument('--usm_weight', type=float, default=None,
+                        help='Override the USM sharpening weight of the degradation preset for the HR targets (0 disables it).')
+    parser.add_argument('--target_blur_sigma', type=float, nargs=2, default=None, metavar=('LO', 'HI'),
+                        help='Soften the training targets: Gaussian blur of the HR crop with a radius drawn per sample '
+                             'from [LO, HI] pixels, applied before the LR is synthesized. Matches the pixel-level '
+                             'sharpness of web-sourced HR images to real camera ground truth. Default: off.')
+    parser.add_argument('--target_blur_prob', type=float, default=1.0,
+                        help='Share of training samples that get --target_blur_sigma (default 1.0).')
 
     # LPIPS: only apply when denoising is mostly done (low sigma)
     parser.add_argument('--lpips_max_sigma', type=float, default=0.7,
@@ -2464,6 +2692,8 @@ def main():
         parser.error("--controlnet_lr_scale must be >= 0")
     if args.lpips_max_sigma < 0:
         parser.error("--lpips_max_sigma must be >= 0")
+    if not (0.0 <= args.ema_decay < 1.0):
+        parser.error("--ema_decay must be in [0, 1)")
     if args.benchmark_steps < 0 or args.benchmark_warmup_steps < 0:
         parser.error("--benchmark_steps and --benchmark_warmup_steps must be >= 0")
     if args.benchmark_steps > 0 and not args.benchmark_output:
@@ -2496,6 +2726,25 @@ def main():
             "PEFT is required for LoRA training. Install with: pip install peft>=0.10"
         )
     realesrgan_cfg, usm_cfg, degradation_preset_desc = get_degradation_preset(args.degradation_preset)
+    realesrgan_cfg_alt = None
+    if args.degradation_mix_preset:
+        if not 0.0 < args.degradation_mix_prob < 1.0:
+            parser.error("--degradation_mix_prob must be strictly between 0 and 1")
+        realesrgan_cfg_alt = get_degradation_preset(args.degradation_mix_preset)[0]
+        degradation_preset_desc += (f" | mixed per sample with {args.degradation_mix_preset} "
+                                    f"(probability {args.degradation_mix_prob}): {realesrgan_cfg_alt}")
+    if args.usm_weight is not None:
+        if args.usm_weight < 0:
+            parser.error("--usm_weight must be >= 0")
+        usm_cfg['weight'] = float(args.usm_weight)
+    target_blur_sigma = getattr(args, 'target_blur_sigma', None)
+    if target_blur_sigma is not None:
+        if not 0.0 <= target_blur_sigma[0] <= target_blur_sigma[1] or target_blur_sigma[1] <= 0:
+            parser.error("--target_blur_sigma needs 0 <= LO <= HI and HI > 0")
+        if not 0.0 < args.target_blur_prob <= 1.0:
+            parser.error("--target_blur_prob must be in (0, 1]")
+    if args.pixel_lr_scale <= 0:
+        parser.error("--pixel_lr_scale must be > 0")
 
     # DFM adapters and the DFM pixel loss are sigma-gated: on steps where the
     # DFM path is skipped, DFM adapter params (and their zero_conv) get no
@@ -2620,7 +2869,7 @@ def main():
         print(f"Control Guidance Window: [{args.control_guidance_start}, {args.control_guidance_end}]")
         print(f"Validation: steps={args.val_num_steps}, samples={args.val_num_samples}, lpips={args.val_calc_lpips}")
         print(f"Best Metric: {args.best_metric}, Reset Best On Resume: {args.reset_best_on_resume}")
-        print(f"Learning Rate: {args.lr} (Pixel branch: {args.lr * 10})")
+        print(f"Learning Rate: {args.lr} (Pixel branch: {args.lr * args.pixel_lr_scale})")
         print(
             f"DFM: ON (pixel_w={args.dfm_pixel_weight}, "
             f"lpips_w={args.dfm_lpips_weight}, sigma_gate={args.dfm_sigma_gate}, "
@@ -2727,14 +2976,18 @@ def main():
             {"params": system.controlnet.parameters(), "lr": controlnet_lr}
         )
     optimizer_grouped_parameters.append(
-        {"params": pixel_branch_params, "lr": args.lr * 10.0}
+        {"params": pixel_branch_params, "lr": args.lr * float(args.pixel_lr_scale)}
     )
+    # Position of the LoRA group, for logging its learning rate. The last group is the text delta
+    # whenever that one is trained, so indexing with [-1] reported the text-delta LR as the LoRA LR.
+    lora_group_idx = -1
     if args.use_lora:
         if len(lora_params) == 0:
             raise RuntimeError(
                 "[LoRA] no trainable LoRA params were found. "
                 "Check target_modules regex vs. Transformer module names."
             )
+        lora_group_idx = len(optimizer_grouped_parameters)
         optimizer_grouped_parameters.append(
             {"params": lora_params, "lr": args.lora_lr}
         )
@@ -2748,7 +3001,7 @@ def main():
         text_lr_str = f", text_delta={args.text_embed_lr:.2e}" if len(text_embed_params) > 0 else " (text frozen)"
         print(
             f"[Training] LR groups: controlnet={controlnet_lr:.2e} "
-            f"(scale={args.controlnet_lr_scale}), pixel={args.lr * 10.0:.2e}, "
+            f"(scale={args.controlnet_lr_scale}), pixel={args.lr * float(args.pixel_lr_scale):.2e}, "
             f"lora={args.lora_lr:.2e}{text_lr_str}"
         )
 
@@ -2780,6 +3033,10 @@ def main():
         usm_radius=usm_cfg['radius'],
         usm_threshold=usm_cfg['threshold'],
         usm_apply_prob=usm_cfg['apply_prob'],
+        realesrgan_cfg_alt=realesrgan_cfg_alt,
+        alt_prob=args.degradation_mix_prob if realesrgan_cfg_alt is not None else 0.0,
+        target_blur_sigma=target_blur_sigma,
+        target_blur_prob=getattr(args, 'target_blur_prob', 1.0),
     )
     if real_paired_hr_dirs:
         datasets = [train_dataset]
@@ -2825,7 +3082,7 @@ def main():
 
     steps_per_epoch = len(train_loader)
     num_training_steps = args.epochs * steps_per_epoch
-    num_warmup_steps = args.warmup_epochs * steps_per_epoch
+    num_warmup_steps = int(round(args.warmup_epochs * steps_per_epoch))
     val_samples = len(val_dataset) if val_dataset is not None else 0
     train_dataset_name = infer_dataset_name(args.hr_dir, train_lr_dir, args.lr_dir)
     val_dataset_name = infer_dataset_name(args.val_hr_dir, args.val_lr_dir)
@@ -3043,9 +3300,11 @@ def main():
         # --epochs (different LR, different data, different duration). So by
         # default we do NOT restore optimizer / lr_scheduler state on resume.
         # Pass --resume_optimizer / --resume_lr_scheduler to keep old behavior.
+        optimizer_state_restored = False
         if args.resume_optimizer and 'optimizer_state_dict' in ckpt:
             try:
                 optimizer.load_state_dict(ckpt['optimizer_state_dict'])
+                optimizer_state_restored = True
                 if is_main:
                     print("[Resume] Restored optimizer state (--resume_optimizer).")
             except Exception as e:
@@ -3053,6 +3312,10 @@ def main():
                     print(f"[Resume][WARN] optimizer state_dict load failed ({e}); optimizer starts fresh.")
         elif is_main:
             print("[Resume] Optimizer starts fresh (pass --resume_optimizer to keep AdamW momentum).")
+        # All resumed weights and resets above were written into the model after
+        # accelerator.prepare(); make the DeepSpeed optimizer start from them.
+        if not optimizer_state_restored and _refresh_deepspeed_master_weights(optimizer) and is_main:
+            print("[Resume] Synced DeepSpeed fp32 master weights with the resumed model weights.")
         if args.resume_lr_scheduler and 'lr_scheduler_state_dict' in ckpt:
             try:
                 scheduler_state = dict(ckpt['lr_scheduler_state_dict'])
@@ -3140,6 +3403,9 @@ def main():
             f.write(f"Degradation Preset: {args.degradation_preset} ({degradation_preset_desc})\n")
             f.write(f"Degradation CFG: {realesrgan_cfg}\n")
             f.write(f"USM CFG: {usm_cfg}\n")
+            if target_blur_sigma is not None:
+                f.write(f"Target Blur: Gaussian radius U({target_blur_sigma[0]}, {target_blur_sigma[1]}) px, "
+                        f"probability {args.target_blur_prob}\n")
             if real_paired_hr_dirs:
                 f.write(
                     f"Real Paired Mix: HR={real_paired_hr_dirs}, "
@@ -3209,6 +3475,13 @@ def main():
                 f"[Training] epochs_mode=absolute: {start_epoch} -> {end_epoch} "
                 f"(target absolute epoch={args.epochs})"
             )
+    weight_ema = None
+    best_ema_psnr = 0.0
+    best_ema_lpips = float('inf')
+    if args.ema_decay > 0 and is_main:
+        weight_ema = WeightEMA(accelerator.unwrap_model(system), args.ema_decay)
+        print(f"[EMA] Averaging {len(weight_ema.params)} trainable tensors, decay={args.ema_decay}")
+
     for epoch in range(start_epoch, end_epoch):
         unwrapped = accelerator.unwrap_model(system)
         unwrapped.pixel_extractor.train()
@@ -3279,9 +3552,11 @@ def main():
             epoch_losses.append(loss_item)
             postfix = {'loss': f'{loss_item:.4f}', 'lr': f'{lr_scheduler.get_last_lr()[0]:.2e}'}
             if args.use_lora and len(lr_scheduler.get_last_lr()) >= 2:
-                postfix['lora_lr'] = f'{lr_scheduler.get_last_lr()[-1]:.2e}'
+                postfix['lora_lr'] = f'{lr_scheduler.get_last_lr()[lora_group_idx]:.2e}'
             pbar.set_postfix(postfix)
             global_step += 1
+            if weight_ema is not None and global_step % grad_accum_steps == 0:
+                weight_ema.update()
 
             del hr, lr, hr_lat, lr_lat, loss
             if args.empty_cache_steps > 0 and (global_step % args.empty_cache_steps == 0):
@@ -3344,6 +3619,9 @@ def main():
         # Validation
         val_psnr = 0.0
         val_lpips = None
+        val_psnr_cf = None
+        val_lpips_cf = None
+        val_metrics_ema = None
         if val_loader and (epoch + 1) % args.val_interval == 0:
             if is_main:
                 val_metrics = validate(
@@ -3351,9 +3629,24 @@ def main():
                     num_samples=args.val_num_samples, num_steps=args.val_num_steps,
                     guidance=args.guidance, strength=args.strength,
                     lpips_model=val_lpips_model if args.val_calc_lpips else None,
+                    seed=args.val_seed,
                 )
                 val_psnr = val_metrics['psnr']
                 val_lpips = val_metrics['lpips']
+                val_psnr_cf = val_metrics.get('psnr_cf')
+                val_lpips_cf = val_metrics.get('lpips_cf')
+                if weight_ema is not None:
+                    weight_ema.swap_in()
+                    try:
+                        val_metrics_ema = validate(
+                            system, accelerator, val_loader, device,
+                            num_samples=args.val_num_samples, num_steps=args.val_num_steps,
+                            guidance=args.guidance, strength=args.strength,
+                            lpips_model=val_lpips_model if args.val_calc_lpips else None,
+                            seed=args.val_seed,
+                        )
+                    finally:
+                        weight_ema.swap_out()
 
         if is_main:
             lr_current = lr_scheduler.get_last_lr()[0]
@@ -3381,6 +3674,18 @@ def main():
             if dfm_zc_norm is not None:
                 extra_tag += f", DFM_zc={dfm_zc_norm:.4f}"
             extra_tag += f", TextDeltaRMS={text_delta_rms:.6f}, TextDeltaNorm={text_delta_norm:.4f}"
+            if val_psnr_cf is not None:
+                extra_tag += f", PSNR_cf={val_psnr_cf:.2f}"
+            if val_lpips_cf is not None:
+                extra_tag += f", LPIPS_cf={val_lpips_cf:.4f}"
+            if val_metrics_ema is not None:
+                extra_tag += f", EMA_PSNR={val_metrics_ema['psnr']:.2f}"
+                if val_metrics_ema.get('lpips') is not None:
+                    extra_tag += f", EMA_LPIPS={val_metrics_ema['lpips']:.4f}"
+                if val_metrics_ema.get('psnr_cf') is not None:
+                    extra_tag += f", EMA_PSNR_cf={val_metrics_ema['psnr_cf']:.2f}"
+                if val_metrics_ema.get('lpips_cf') is not None:
+                    extra_tag += f", EMA_LPIPS_cf={val_metrics_ema['lpips_cf']:.4f}"
             if val_lpips is not None:
                 log_line = (
                     f"Epoch {epoch+1}: Loss={avg_loss:.6f}, PSNR={val_psnr:.2f}, "
@@ -3392,7 +3697,7 @@ def main():
                     f"LR={lr_current:.2e}{extra_tag}\n"
                 )
             if args.use_lora and len(lr_scheduler.get_last_lr()) >= 2:
-                log_line = log_line.rstrip("\n") + f", LoRA_LR={lr_scheduler.get_last_lr()[-1]:.2e}\n"
+                log_line = log_line.rstrip("\n") + f", LoRA_LR={lr_scheduler.get_last_lr()[lora_group_idx]:.2e}\n"
             with open(log_path, 'a') as f:
                 f.write(log_line)
 
@@ -3402,14 +3707,14 @@ def main():
                     f"Epoch {epoch+1}: loss={avg_loss:.4f}, val_psnr={val_psnr:.2f} dB, "
                     f"val_lpips={val_lpips:.4f}, lr={lr_current:.2e}, gate={gate_value:.4f}"
                     + dfm_print
-                    + (f", lora_lr={lr_scheduler.get_last_lr()[-1]:.2e}" if args.use_lora and len(lr_scheduler.get_last_lr()) >= 2 else "")
+                    + (f", lora_lr={lr_scheduler.get_last_lr()[lora_group_idx]:.2e}" if args.use_lora and len(lr_scheduler.get_last_lr()) >= 2 else "")
                 )
             else:
                 print(
                     f"Epoch {epoch+1}: loss={avg_loss:.4f}, val_psnr={val_psnr:.2f} dB, "
                     f"lr={lr_current:.2e}, gate={gate_value:.4f}"
                     + dfm_print
-                    + (f", lora_lr={lr_scheduler.get_last_lr()[-1]:.2e}" if args.use_lora and len(lr_scheduler.get_last_lr()) >= 2 else "")
+                    + (f", lora_lr={lr_scheduler.get_last_lr()[lora_group_idx]:.2e}" if args.use_lora and len(lr_scheduler.get_last_lr()) >= 2 else "")
                 )
 
             improved = False
@@ -3447,14 +3752,53 @@ def main():
                                best_metric=args.best_metric,
                                best_metric_value=best_value,
                                lora_config=lora_cfg_for_ckpt,
-                               optimizer=optimizer,
-                               lr_scheduler=lr_scheduler,
+                               optimizer=None if args.ckpt_no_optimizer else optimizer,
+                               lr_scheduler=None if args.ckpt_no_optimizer else lr_scheduler,
                                global_step=global_step,
                                training_data=train_data_info)
                 if args.best_metric == 'lpips' and best_value is not None:
                     print(f"  -> New best LPIPS: {best_value:.4f}")
                 else:
                     print(f"  -> New best PSNR: {best_value:.2f} dB")
+
+            if weight_ema is not None:
+                ema_psnr = val_metrics_ema['psnr'] if val_metrics_ema is not None else None
+                ema_lpips = val_metrics_ema.get('lpips') if val_metrics_ema is not None else None
+                ema_improved = False
+                if args.best_metric == 'psnr':
+                    if ema_psnr is not None and ema_psnr > best_ema_psnr:
+                        best_ema_psnr = ema_psnr
+                        ema_improved = True
+                elif ema_lpips is not None and ema_lpips < best_ema_lpips:
+                    best_ema_lpips = ema_lpips
+                    ema_improved = True
+                ema_targets = []
+                if ema_improved:
+                    ema_targets.append('best_model_ema.pt')
+                if (epoch + 1) % args.save_interval == 0:
+                    ema_targets.append(f'epoch{epoch+1}_ema.pt')
+                if ema_targets:
+                    weight_ema.swap_in()
+                    try:
+                        for ema_name in ema_targets:
+                            save_checkpoint(system, accelerator, epoch, avg_loss,
+                                           ema_psnr if ema_psnr is not None else 0.0,
+                                           args.pixel_weight, args.strength,
+                                           args.control_guidance_start, args.control_guidance_end,
+                                           os.path.join(save_dir, ema_name),
+                                           lpips_weight=args.lpips_weight,
+                                           lpips_apply_prob=args.lpips_apply_prob,
+                                           val_lpips=ema_lpips,
+                                           best_metric=args.best_metric,
+                                           best_metric_value=(ema_lpips if args.best_metric == 'lpips' else ema_psnr),
+                                           lora_config=lora_cfg_for_ckpt,
+                                           global_step=global_step,
+                                           training_data=train_data_info)
+                    finally:
+                        weight_ema.swap_out()
+                    if ema_improved:
+                        print(f"  -> New best EMA checkpoint (PSNR {ema_psnr:.2f}"
+                              + (f", LPIPS {ema_lpips:.4f})" if ema_lpips is not None else ")"))
 
             if (epoch + 1) % args.save_interval == 0:
                 save_checkpoint(system, accelerator, epoch, avg_loss, val_psnr,
@@ -3467,8 +3811,8 @@ def main():
                                best_metric=args.best_metric,
                                best_metric_value=(val_lpips if args.best_metric == 'lpips' else val_psnr),
                                lora_config=lora_cfg_for_ckpt,
-                               optimizer=optimizer,
-                               lr_scheduler=lr_scheduler,
+                               optimizer=None if args.ckpt_no_optimizer else optimizer,
+                               lr_scheduler=None if args.ckpt_no_optimizer else lr_scheduler,
                                global_step=global_step,
                                training_data=train_data_info)
 
@@ -3504,10 +3848,28 @@ def main():
                        best_metric=args.best_metric,
                        best_metric_value=final_best_value,
                        lora_config=lora_cfg_for_ckpt,
-                       optimizer=optimizer,
-                       lr_scheduler=lr_scheduler,
+                       optimizer=None if args.ckpt_no_optimizer else optimizer,
+                       lr_scheduler=None if args.ckpt_no_optimizer else lr_scheduler,
                        global_step=global_step,
                        training_data=train_data_info)
+        if weight_ema is not None:
+            weight_ema.swap_in()
+            try:
+                save_checkpoint(system, accelerator, end_epoch - 1, avg_loss, best_ema_psnr,
+                               args.pixel_weight, args.strength,
+                               args.control_guidance_start, args.control_guidance_end,
+                               os.path.join(save_dir, 'final_model_ema.pt'),
+                               lpips_weight=args.lpips_weight,
+                               lpips_apply_prob=args.lpips_apply_prob,
+                               val_lpips=(best_ema_lpips if np.isfinite(best_ema_lpips) else None),
+                               best_metric=args.best_metric,
+                               best_metric_value=(best_ema_psnr if args.best_metric == 'psnr'
+                                                  else (best_ema_lpips if np.isfinite(best_ema_lpips) else None)),
+                               lora_config=lora_cfg_for_ckpt,
+                               global_step=global_step,
+                               training_data=train_data_info)
+            finally:
+                weight_ema.swap_out()
 
         print("\n" + "=" * 70)
         print("Training Complete!")
