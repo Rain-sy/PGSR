@@ -10,8 +10,8 @@ __pycache__/
 *.pth
 *.safetensors
 ckpt/
-checkpoints/
-Data/
+checkpoints
+Data
 outputs/
 eval_*/
 .claude/worktrees/
@@ -27,7 +27,7 @@ scripts/
 tests/
 tools/
 configs/paper_compare/
-external_baselines/
+external_baselines
 src/taming-transformers/
 
 # Local data/model acquisition utilities
